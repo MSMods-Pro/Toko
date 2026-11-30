@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "server.js": {
+      "maxDuration": 60,
+      "includeFiles": "api/dist/bundle.cjs"
+    }
+  },
+  "installCommand": "npm install --include=dev --no-audit --no-fund",
+  "buildCommand": "npm run build:vercel"
+}

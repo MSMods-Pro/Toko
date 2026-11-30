@@ -1,0 +1,1211 @@
+/**
+ * Toko in API form — Unified Streaming + Torrent API
+ *
+ * Endpoints:
+ *   GET /api/v3/health                   — Health check
+ *   GET /api/v3/toko/stream              — Stream sources only (SSE or JSON)
+ *   GET /api/v3/toko/torrent             — Torrent sources only (SSE or JSON)
+ *   GET /api/v3/toko/sources             — All sources: streams + torrents (SSE or JSON)
+ *   GET /api/v3/toko/debug               — Raw diagnostics per provider
+ *   GET /api/v3/toko/languages           — Language capabilities
+ *   GET /download/:anilistId/:episode    — Download-ready media sources
+ *   GET /api/v3/toko/index/episodes      — Episode index
+ *   GET /api/v3/toko/manga/chapters      — Manga chapters (all providers, merged)
+ *   GET /api/v3/toko/manga/pages         — Pages for one chapter (by chapterKey)
+ *   GET /api/v3/toko/index/chapters      — Chapter index (alias of manga/chapters)
+ *
+ * Add ?stream=0 to any endpoint to get a plain JSON response instead of SSE.
+ *
+ * Sources are categorized by:
+ *   - language (BCP-47 code, human label, isDub)
+ *   - type (hls, mp4, embed, torrent)
+ *   - server/provider name
+ *
+ * Cache: in-memory LRU, 10-min TTL for streams, 30-min for torrents.
+ */
+import express from 'express';
+import cors from 'cors';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+
+// ── Bundle loading ────────────────────────────────────────────────────────────
+
+const TOKO_BUNDLE_SRC = [
+  path.resolve(__dirname, '../dist/bundle.cjs'),
+  path.resolve(__dirname, '../dist/bundle.js'),
+  path.resolve(__dirname, '../../dist/bundle.js'),
+].find(existsSync) || path.resolve(__dirname, '../dist/bundle.cjs');
+
+function loadBundle() {
+  if (!existsSync(TOKO_BUNDLE_SRC)) {
+    throw new Error(
+      `Toko bundle not found at ${TOKO_BUNDLE_SRC}. Run: npm run build:vercel`,
+    );
+  }
+
+  // The .cjs file lives under api/dist, so Node resolves external packages
+  // from the project's node_modules. It is read-only-safe on Vercel.
+  const resolved = require.resolve(TOKO_BUNDLE_SRC);
+  delete require.cache[resolved];
+  const mod = require(resolved);
+  const Bundle = mod.default || mod;
+  const instance = typeof Bundle === 'function' ? new Bundle() : Bundle;
+  if (!instance || typeof instance.single !== 'function') {
+    throw new Error('Toko bundle does not expose single()');
+  }
+  return instance;
+}
+
+let toko = null;
+function getToko() {
+  if (!toko) {
+    try {
+      toko = loadBundle();
+      console.log(`[toko-api] bundle loaded (${toko.constructor?.name || 'toko'})`);
+    } catch (err) {
+      console.error('[toko-api] failed to load bundle:', err.message);
+    }
+  }
+  return toko;
+}
+
+// ── In-Memory Cache ───────────────────────────────────────────────────────────
+
+const STREAM_TTL_MS  = 10 * 60 * 1000; // 10 minutes
+const TORRENT_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MANGA_TTL_MS   = 30 * 60 * 1000; // 30 minutes (chapter lists change rarely)
+const MAX_CACHE_SIZE = 200;
+
+const cache = new Map(); // key → { data, expiresAt }
+
+function cacheKey(type, opts) {
+  const providerOptions = opts.providerOptions || {};
+  return [
+    type,
+    opts.contentMode, opts.tatakaiId, JSON.stringify(opts.sourceIds || {}),
+    opts.anilistId,
+    opts.episode,
+    opts.resolution,
+    (opts.preferredLanguages || []).join(','),
+    providerOptions.maxConcurrency ?? '',
+    providerOptions.maxRetries ?? '',
+    providerOptions.retryDelayMs ?? '',
+    providerOptions.timeoutMs ?? '',
+  ].join(':');
+}
+
+function cacheGet(key) {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function cacheSet(key, data, ttl) {
+  if (cache.size >= MAX_CACHE_SIZE) {
+    // Evict oldest entry
+    const oldest = cache.keys().next().value;
+    cache.delete(oldest);
+  }
+  cache.set(key, { data, expiresAt: Date.now() + ttl });
+}
+
+// ── AniList title pre-fetch ───────────────────────────────────────────────────
+
+const anilistTitleCache = new Map(); // anilistId → { titles, expiresAt }
+const ANILIST_TITLE_TTL = 60 * 60 * 1000; // 1 hour
+
+// AniList lists a show's synonyms mostly as *localized* titles — Korean, Thai,
+// Italian, Indonesian. None match the English/Japanese catalogues these providers
+// index, and every extra title is another HTTP request for the providers that
+// iterate all of them. Keep only Latin-script synonyms, capped at 2.
+//
+// Must stay identical to `usefulSynonyms` in
+// desktop/runtime/extension-api-host/host-server.cjs — when these two diverge,
+// this endpoint and the in-app host return different results for the same show,
+// which is indistinguishable from the app dropping sources.
+const LATIN_TITLE_RE = /^[\p{Script=Latin}\p{Nd}\p{P}\p{Zs}\p{S}]+$/u;
+
+// "JJK", "KnY", "OP" — real alternate names, but a site search for the
+// initialism finds nothing, and they'd otherwise consume both synonym slots
+// ahead of a usable alternate release name ("Sorcery Fight").
+function isAbbreviation(s) {
+  if (/\s/.test(s)) return false;
+  if (s.length <= 4) return true;
+  return s.length <= 6 && s === s.toUpperCase() && /[A-Z]/.test(s);
+}
+
+function usefulSynonyms(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((s) => typeof s === 'string')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 2 && LATIN_TITLE_RE.test(s) && !isAbbreviation(s))
+    .slice(0, 2);
+}
+
+async function fetchAniListTitles(anilistId) {
+  if (!anilistId || anilistId <= 0) return [];
+
+  const cached = anilistTitleCache.get(anilistId);
+  if (cached && Date.now() < cached.expiresAt) return cached.titles;
+
+  try {
+    const res = await fetch('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        query: `query ($id: Int) { Media(id: $id, type: ANIME) { title { english romaji userPreferred native } synonyms } }`,
+        variables: { id: anilistId },
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const payload = await res.json();
+    const media = payload?.data?.Media;
+    const t = media?.title;
+    // Canonical titles first — providers that only try `titles[0]` or
+    // `.slice(0, 2)` must still get the best names, so synonyms go last.
+    const titles = [t?.english, t?.romaji, t?.userPreferred, t?.native, ...usefulSynonyms(media?.synonyms)]
+      .filter(Boolean)
+      .map((v) => String(v).trim())
+      .filter((v, i, a) => a.findIndex((x) => x.toLowerCase() === v.toLowerCase()) === i);
+
+    anilistTitleCache.set(anilistId, { titles, expiresAt: Date.now() + ANILIST_TITLE_TTL });
+    return titles;
+  } catch {
+    return [];
+  }
+}
+
+// ── Language helpers ──────────────────────────────────────────────────────────
+
+const LANG_LABEL_MAP = {
+  ja: 'Japanese', en: 'English', ar: 'Arabic', fr: 'French', de: 'German',
+  pl: 'Polish', zh: 'Chinese', es: 'Spanish', pt: 'Portuguese', it: 'Italian',
+  ko: 'Korean', hi: 'Hindi', ta: 'Tamil', te: 'Telugu', ml: 'Malayalam',
+  kn: 'Kannada', bn: 'Bengali', mr: 'Marathi', und: 'Unknown',
+};
+
+const LANG_FLAG_MAP = {
+  ja: '🇯🇵', en: '🇬🇧', ar: '🇸🇦', fr: '🇫🇷', de: '🇩🇪',
+  pl: '🇵🇱', zh: '🇨🇳', es: '🇪🇸', pt: '🇵🇹', it: '🇮🇹',
+  ko: '🇰🇷', hi: '🇮🇳', ta: '🇮🇳', te: '🇮🇳', ml: '🇮🇳',
+  kn: '🇮🇳', bn: '🇮🇳', mr: '🇮🇳', und: '🌐',
+};
+
+/**
+ * Provider-level default language inference when no audioLanguage is set.
+ * Keeps server.js self-contained without requiring the bundle's language util.
+ */
+const PROVIDER_DEFAULT_LANG = {
+  desidub:     { code: 'hi', name: 'Hindi',   isDub: true },
+  aniworld:    { code: 'de', name: 'German',  isDub: true },
+  animepahe:   { code: 'ja', name: 'Japanese', isDub: false },
+  toonstream:  { code: 'en', name: 'English', isDub: true },
+  fouranime:   { code: 'en', name: 'English', isDub: true },
+  nyaa:        { code: 'ja', name: 'Japanese', isDub: false },
+  acgrip:      { code: 'ja', name: 'Japanese', isDub: false },
+  animetosho:  { code: 'ja', name: 'Japanese', isDub: false },
+  subplease:   { code: 'ja', name: 'Japanese', isDub: false },
+  seadex:      { code: 'ja', name: 'Japanese', isDub: false },
+};
+
+function inferLanguage(source) {
+  const providerKey = (source.providerName || source.source || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (PROVIDER_DEFAULT_LANG[providerKey]) return PROVIDER_DEFAULT_LANG[providerKey];
+
+  const srcLower = (source.source || '').toLowerCase();
+  if (/\bdub\b/.test(srcLower))       return { code: 'en', name: 'English',   isDub: true };
+  if (/\bsub\b/.test(srcLower))       return { code: 'ja', name: 'Japanese',  isDub: false };
+  if (/\bhindi\b/.test(srcLower))     return { code: 'hi', name: 'Hindi',     isDub: true };
+  if (/\btamil\b/.test(srcLower))     return { code: 'ta', name: 'Tamil',     isDub: true };
+  if (/\btelugu\b/.test(srcLower))    return { code: 'te', name: 'Telugu',    isDub: true };
+  if (/\bkannada\b/.test(srcLower))   return { code: 'kn', name: 'Kannada',   isDub: true };
+  if (/\bmalayalam\b/.test(srcLower)) return { code: 'ml', name: 'Malayalam', isDub: true };
+  if (/\bbengali\b/.test(srcLower))   return { code: 'bn', name: 'Bengali',   isDub: true };
+  if (/\bmarathi\b/.test(srcLower))   return { code: 'mr', name: 'Marathi',   isDub: true };
+  if (/\barabic\b/.test(srcLower))    return { code: 'ar', name: 'Arabic',    isDub: true };
+  if (/\bfrench\b/.test(srcLower))    return { code: 'fr', name: 'French',    isDub: true };
+  if (/\bgerman\b/.test(srcLower))    return { code: 'de', name: 'German',    isDub: true };
+
+  const urlLower = (source.url || '').toLowerCase();
+  if (/\/hindi\/|[_-]hindi[_-]/.test(urlLower))       return { code: 'hi', name: 'Hindi',     isDub: true };
+  if (/\/tamil\/|[_-]tamil[_-]/.test(urlLower))       return { code: 'ta', name: 'Tamil',     isDub: true };
+  if (/\/telugu\/|[_-]telugu[_-]/.test(urlLower))     return { code: 'te', name: 'Telugu',    isDub: true };
+  if (/\/kannada\/|[_-]kannada[_-]/.test(urlLower))   return { code: 'kn', name: 'Kannada',   isDub: true };
+  if (/\/malayalam\/|[_-]malayalam[_-]/.test(urlLower)) return { code: 'ml', name: 'Malayalam', isDub: true };
+  if (/\/arabic\/|[_-]arabic[_-]/.test(urlLower))     return { code: 'ar', name: 'Arabic',    isDub: true };
+  if (/\/french\/|[_-]french[_-]/.test(urlLower))     return { code: 'fr', name: 'French',    isDub: true };
+  if (/\/german\/|[_-]german[_-]/.test(urlLower))     return { code: 'de', name: 'German',    isDub: true };
+
+  // Default: Japanese sub for anime providers
+  return { code: 'ja', name: 'Japanese', isDub: false };
+}
+
+const isHls = (url) => /\.m3u8($|[?#/])/i.test(String(url || ''));
+
+function resolveSourceType(s) {
+  if (s.sourceType === 'torrent') return 'torrent';
+  if (s.sourceType === 'hls' || isHls(s.url)) return 'hls';
+  if (s.sourceType === 'mp4' || /\.(mp4|m4v|webm|mkv)($|[?#])/i.test(s.url || '')) return 'mp4';
+  return 'embed';
+}
+
+function hasUsableUrl(source) {
+  return source && typeof source.url === 'string' && source.url.trim().length > 0;
+}
+
+/** Full normalization of a raw SourceResult from a provider */
+function normalizeSource(s) {
+  const type = resolveSourceType(s);
+
+  // Resolve language
+  let langCode = s.audioLanguage;
+  let langName = s.language;
+  let isDub = false;
+
+  if (!langCode || langCode === 'und') {
+    const inferred = inferLanguage(s);
+    langCode = inferred.code;
+    langName = langName || inferred.name;
+    isDub = inferred.isDub;
+  } else {
+    langName = langName || LANG_LABEL_MAP[langCode] || langCode.toUpperCase();
+    isDub = langCode !== 'ja' && langCode !== 'und';
+  }
+
+  const flag = LANG_FLAG_MAP[langCode] || '🌐';
+  const cleanLangName = (langName || '').replace(/\s+dub$/i, '').trim();
+  const isDubLabel = isDub ? ' Dub' : '';
+  const languageLabel = `${flag} ${cleanLangName}${isDubLabel}`.replace(/\s+/g, ' ').trim();
+
+  const providerName = s.providerName || s.source || 'toko';
+  const providerKey = (providerName).toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const server = s.server || s.source || providerKey;
+
+  return {
+    ...s,
+    url: String(s.url || '').trim(),
+    providerName,
+    providerKey,
+    server,
+    audioLanguage: langCode,
+    language: langName,
+    languageLabel,
+    isDub,
+    type,
+    isM3U8: type === 'hls',
+    isEmbed: type === 'embed',
+    isTorrent: type === 'torrent',
+    // Torrent metadata — pass through with 0 defaults for display
+    seeders: s.seeders ?? (type === 'torrent' ? 0 : undefined),
+    leechers: s.leechers ?? (type === 'torrent' ? 0 : undefined),
+    peers: s.peers ?? (type === 'torrent' ? (s.seeders ?? 0) + (s.leechers ?? 0) : undefined),
+    torrentTitle: s.torrentTitle,
+    fileSize: s.fileSize,
+  };
+}
+
+function categorize(sources) {
+  const byLanguage = {};
+  const byType = {};
+
+  for (const s of sources) {
+    const langKey = s.audioLanguage || 'und';
+    (byLanguage[langKey] ||= { code: langKey, label: s.language || LANG_LABEL_MAP[langKey] || langKey, flag: LANG_FLAG_MAP[langKey] || '🌐', isDub: s.isDub, sources: [] }).sources.push(s);
+
+    const typeKey = s.type || 'embed';
+    (byType[typeKey] ||= []).push(s);
+  }
+
+  return { byLanguage, byType };
+}
+
+// ── Request option parsing ────────────────────────────────────────────────────
+
+function parseTitles(query) {
+  const raw = query['titles[]'] || query.titles;
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw.map(String) : [String(raw)];
+}
+
+async function optionsFromReq(req, overrides = {}) {
+  const anilistId = Number(overrides.anilistId ?? req.query.anilistId);
+  const safeAnilistId = Number.isFinite(anilistId) && anilistId > 0 ? anilistId : 0;
+
+  // Merge caller-provided titles with AniList-fetched canonical titles
+  const callerTitles = parseTitles(req.query).filter(Boolean);
+  const anilistTitles = await fetchAniListTitles(safeAnilistId);
+
+  // Deduplicate: AniList titles first (most canonical), then caller titles
+  const seen = new Set(anilistTitles.map(t => t.toLowerCase()));
+  const extraTitles = callerTitles.filter(t => t && !seen.has(t.toLowerCase()));
+  const titles = [...anilistTitles, ...extraTitles];
+
+  // A large fan-out causes several catalogue hosts to throttle or challenge
+  // requests from the same client. Keep the API conservative by default while
+  // still allowing callers to opt into a different runner setting.
+  const providerOptions = { maxConcurrency: 2, timeoutMs: 15_000 };
+  for (const key of ['maxConcurrency', 'maxRetries', 'retryDelayMs', 'timeoutMs']) {
+    const raw = req.query[key];
+    if (raw == null || raw === '') continue;
+    const value = Number(raw);
+    if (Number.isFinite(value)) providerOptions[key] = value;
+  }
+
+  return {
+    ...(safeAnilistId ? { anilistId: safeAnilistId } : {}),
+    contentMode: req.query.contentMode === 'adult' ? 'adult' : 'sfw',
+    tatakaiId: req.query.tatakaiId || undefined,
+    sourceIds: parseSourceIds(req.query.sourceIds),
+    titles,
+    episode: overrides.episode != null
+      ? Number(overrides.episode)
+      : (req.query.episode ? Number(req.query.episode) : 1),
+    resolution: String(req.query.resolution || '1080p'),
+    preferredLanguage: req.query.preferredLanguage ? String(req.query.preferredLanguage) : undefined,
+    preferredLanguages: req.query.preferredLanguages
+      ? String(req.query.preferredLanguages).split(',')
+      : undefined,
+    ...(Object.keys(providerOptions).length ? { providerOptions } : {}),
+  };
+}
+
+// ── SSE helpers ───────────────────────────────────────────────────────────────
+
+function startSSE(res) {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+}
+
+function sseEvent(res, event, data) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function buildFinalResponse(allSources, providerStatus, cached) {
+  // A provider failure must not become a playable SSE/JSON entry with an empty
+  // URL. This also protects cached responses built before a provider was fixed.
+  const normalized = allSources.filter(hasUsableUrl).map(normalizeSource);
+  const { byLanguage, byType } = categorize(normalized);
+  return {
+    sources: normalized,
+    byLanguage,
+    byType,
+    providerStatus,
+    count: normalized.length,
+    cached,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+// ── Download endpoint helpers ────────────────────────────────────────────────
+
+const DOWNLOAD_TYPES = new Set(['all', 'stream', 'hls', 'm3u8', 'mp4', 'torrent', 'mkv']);
+
+function normalizedQueryValue(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function splitQueryValues(value) {
+  return String(value || '')
+    .split(',')
+    .map(value => value.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function languageMatches(source, requestedLanguages) {
+  if (requestedLanguages.length === 0) return true;
+
+  const values = [
+    source.audioLanguage,
+    source.language,
+    ...(Array.isArray(source.subtitles)
+      ? source.subtitles.flatMap(track => [track.language, track.label])
+      : []),
+  ]
+    .filter(Boolean)
+    .map(value => String(value).toLowerCase());
+
+  return requestedLanguages.some(requested =>
+    values.some(value => value === requested || value.startsWith(`${requested}-`) || value.includes(requested)),
+  );
+}
+
+function downloadTypeMatches(source, requestedType) {
+  if (requestedType === 'all') return source.type === 'hls' || source.type === 'mp4' || source.type === 'torrent';
+  if (requestedType === 'stream') return source.type === 'hls' || source.type === 'mp4';
+  if (requestedType === 'hls' || requestedType === 'm3u8') return source.type === 'hls';
+  if (requestedType === 'torrent') return source.type === 'torrent';
+  if (requestedType === 'mkv') return source.type === 'torrent' && source.fileFormat === 'mkv';
+  if (requestedType === 'mp4') {
+    return source.type === 'mp4' || (source.type === 'torrent' && source.fileFormat === 'mp4');
+  }
+  return false;
+}
+
+function normalizeDownloadSource(source) {
+  const subtitles = Array.isArray(source.subtitles)
+    ? source.subtitles
+      .filter(track => track && track.url)
+      .map(track => ({
+        url: String(track.url),
+        label: String(track.label || track.language || 'Unknown'),
+        language: String(track.language || 'und'),
+        default: Boolean(track.default),
+      }))
+    : [];
+
+  const result = {
+    url: source.type === 'torrent' ? (source.magnetLink || source.url) : source.url,
+    source: source.source,
+    providerName: source.providerName,
+    providerKey: source.providerKey,
+    server: source.server,
+    type: source.type,
+    quality: source.quality,
+    headers: source.headers || {},
+    audioLanguage: source.audioLanguage || 'und',
+    language: source.language || LANG_LABEL_MAP[source.audioLanguage] || 'Unknown',
+    languageLabel: source.languageLabel,
+    isDub: Boolean(source.isDub),
+    subtitles,
+  };
+
+  if (source.type === 'torrent') {
+    result.torrent = {
+      title: source.torrentTitle || null,
+      fileFormat: source.fileFormat || 'video',
+      fileSize: source.fileSize || null,
+      magnetLink: source.magnetLink || (String(source.url).startsWith('magnet:') ? source.url : null),
+      torrentFileUrl: source.magnetLink ? (source.url !== source.magnetLink ? source.url : null) : source.url,
+      seeders: source.seeders ?? 0,
+      leechers: source.leechers ?? 0,
+      peers: source.peers ?? ((source.seeders ?? 0) + (source.leechers ?? 0)),
+      matchScore: source.matchScore ?? null,
+      releaseGroup: source.releaseGroup || null,
+    };
+  }
+
+  return result;
+}
+
+function collectSubtitles(sources) {
+  const seen = new Set();
+  const subtitles = [];
+
+  for (const source of sources) {
+    for (const subtitle of source.subtitles || []) {
+      const key = `${subtitle.url}\u0000${subtitle.language}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      subtitles.push({
+        ...subtitle,
+        providerName: source.providerName,
+        source: source.source,
+      });
+    }
+  }
+
+  return subtitles;
+}
+
+function buildDownloadResponse(sources, opts, requestedLanguage, requestedType, cached) {
+  const filtered = sources
+    .filter(source => downloadTypeMatches(source, requestedType))
+    .filter(source => languageMatches(source, requestedLanguage))
+    .map(normalizeDownloadSource);
+
+  const languages = [...new Map(
+    filtered.map(source => [
+      source.audioLanguage,
+      {
+        code: source.audioLanguage,
+        label: source.language,
+        isDub: source.isDub,
+        providers: [source.providerName],
+      },
+    ]),
+  ).values()].map(language => ({
+    ...language,
+    providers: [...new Set(language.providers)],
+  }));
+
+  return {
+    anilistId: opts.anilistId,
+    episode: opts.episode,
+    lang: requestedLanguage.length ? requestedLanguage : null,
+    type: requestedType,
+    count: filtered.length,
+    cached,
+    fetchedAt: new Date().toISOString(),
+    languages,
+    subtitles: collectSubtitles(filtered),
+    sources: filtered,
+  };
+}
+
+// ── Manga helpers ─────────────────────────────────────────────────────────────
+//
+// Manga runs over the same bundle as streams, but a different contract:
+// `getMangaChapters` returns nested MangaChapterEntry[] and `getMangaPages`
+// returns a bare MangaPageEntry[]. We mirror the desktop IPC shape exactly
+// (desktop/ipc/ipc-runtime.cjs) so an HTTP caller and the in-app host see the
+// same JSON: chapters flatten to one row per source (carrying number, title,
+// volume, language, scanlator), pages carry imageUrl + replay headers.
+
+/** Build MangaChapterParams from the request query. */
+function parseSourceIds(raw) { try { const value = typeof raw === 'string' ? JSON.parse(raw) : raw; return value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).filter(([k,v])=>/^[a-z0-9_-]+$/.test(k)&&typeof v==='string')) : undefined; } catch { return undefined; } }
+function mangaParamsFromReq(req) {
+  const anilistId = Number(req.query.anilistId);
+  const malId = Number(req.query.malId);
+  const titles = parseTitles(req.query).filter(Boolean);
+  return {
+    contentMode: req.query.contentMode === 'adult' ? 'adult' : 'sfw',
+    tatakaiId: req.query.tatakaiId || undefined,
+    sourceIds: parseSourceIds(req.query.sourceIds),
+    ...(Number.isFinite(anilistId) && anilistId > 0 ? { anilistId } : {}),
+    ...(Number.isFinite(malId) && malId > 0 ? { malId } : {}),
+    ...(req.query.title ? { title: String(req.query.title) } : {}),
+    ...(titles.length ? { titles } : {}),
+  };
+}
+
+/**
+ * Flatten nested MangaChapterEntry[] to one row per source, preserving the
+ * chapter-level title/volume and the source-level language/scanlator so the
+ * caller gets language, volume and title without a second lookup.
+ */
+function flattenMangaChapters(entries) {
+  const rows = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const sources = Array.isArray(entry?.sources) ? entry.sources : [];
+    for (const src of sources) {
+      if (!src?.chapterKey) continue;
+      rows.push({
+        number: entry.number,
+        title: entry.title ?? null,
+        volume: entry.volume ?? null,
+        provider: src.provider ?? null,
+        chapterKey: src.chapterKey,
+        providerChapterId: src.providerChapterId ?? src.chapterKey,
+        language: src.language ?? null,
+        scanlator: src.scanlator ?? null,
+        releaseDate: src.releaseDate ?? null,
+      });
+    }
+  }
+  return rows;
+}
+
+/**
+ * Flatten nested NovelChapterEntry[] to one row per source, preserving the
+ * chapter-level title/volume and the source-level translator so the caller
+ * gets translator and title without a second lookup.
+ */
+function flattenNovelChapters(entries) {
+  const rows = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const sources = Array.isArray(entry?.sources) ? entry.sources : [];
+    for (const src of sources) {
+      if (!src?.chapterKey) continue;
+      rows.push({
+        number: entry.number,
+        title: entry.title ?? null,
+        volume: entry.volume ?? null,
+        provider: src.provider ?? null,
+        chapterKey: src.chapterKey,
+        providerChapterId: src.providerChapterId ?? src.chapterKey,
+        language: src.language ?? null,
+        translator: src.translator ?? src.scanlator ?? null,
+        releaseDate: src.releaseDate ?? null,
+      });
+    }
+  }
+  return rows;
+}
+
+// ── Express app ───────────────────────────────────────────────────────────────
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '2mb' }));
+
+// ── Health ────────────────────────────────────────────────────────────────────
+
+app.get('/api/v3/health', (_req, res) => {
+  const ready = !!getToko();
+  res.status(ready ? 200 : 503).json({ ok: ready, service: 'toko-api', toko: ready, cacheSize: cache.size,
+    runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
+    browserBypass: process.env.CF_BYPASS_ENABLED === 'true',
+    namespaces: [{ namespace: 'toko', capabilities: ['anime-streaming','torrent-metadata','manga','novel'], routes: ['sources','stream','torrent','manga/chapters','manga/pages','novel/chapters','novel/content'] }],
+  });
+});
+
+// ── Generic progressive handler ───────────────────────────────────────────────
+
+/**
+ * @param {string} mode  'stream' | 'torrent' | 'sources'
+ */
+async function handleSourceRequest(req, res, mode) {
+  const t = getToko();
+  const empty = { sources: [], byLanguage: {}, byType: {}, providerStatus: [], count: 0, cached: false, fetchedAt: new Date().toISOString() };
+
+  if (!t) return res.json(empty);
+
+  const opts = await optionsFromReq(req);
+  const useSSE = req.query.stream !== '0';
+  const key = cacheKey(mode, opts);
+
+  // Cache hit?
+  const hit = cacheGet(key);
+  if (hit) {
+    hit.cached = true;
+    if (useSSE) {
+      startSSE(res);
+      // Emit all sources as a single chunk so SSE clients work the same way
+      for (const source of hit.sources) {
+        sseEvent(res, 'source', normalizeSource(source));
+      }
+      sseEvent(res, 'done', { totalCount: hit.count, cached: true });
+      return res.end();
+    }
+    return res.json(hit);
+  }
+
+  const allSources = [];
+  const providerStatus = [];
+
+  function onChunk(chunk) {
+    providerStatus.push(chunk.diagnostic);
+    for (const s of chunk.results) {
+      if (!hasUsableUrl(s)) continue;
+      allSources.push(s);
+      if (useSSE) {
+        sseEvent(res, 'source', normalizeSource(s));
+      }
+    }
+    if (useSSE) {
+      sseEvent(res, 'provider_status', chunk.diagnostic);
+    }
+  }
+
+  if (useSSE) startSSE(res);
+
+  try {
+    if (mode === 'stream' && typeof t.streamAll === 'function') {
+      await t.streamAll(opts, onChunk);
+    } else if (mode === 'torrent' && typeof t.torrentAll === 'function') {
+      await t.torrentAll(opts, onChunk);
+    } else if (mode === 'sources' && typeof t.sourcesAll === 'function') {
+      await t.sourcesAll(opts, onChunk);
+    } else {
+      // Fallback to non-progressive single call
+      const raw = mode === 'torrent'
+        ? (await t.batch(opts)).filter(s => s.sourceType === 'torrent')
+        : mode === 'stream'
+          ? await t.single(opts)
+          : await t.batch(opts);
+      for (const s of raw) allSources.push(s);
+    }
+  } catch (err) {
+    console.error(`[toko/${mode}]`, err.message);
+    if (useSSE) {
+      sseEvent(res, 'error', { message: err.message });
+      return res.end();
+    }
+    return res.status(502).json({ ...empty, error: err.message });
+  }
+
+  const ttl = mode === 'torrent' ? TORRENT_TTL_MS : STREAM_TTL_MS;
+  const result = buildFinalResponse(allSources, providerStatus, false);
+  cacheSet(key, result, ttl);
+
+  if (useSSE) {
+    sseEvent(res, 'done', { totalCount: result.count, cached: false });
+    return res.end();
+  }
+
+  return res.json(result);
+}
+
+// ── Routes ────────────────────────────────────────────────────────────────────
+
+/** GET /api/v3/toko/stream — stream sources only */
+app.get('/api/v3/toko/stream', async (req, res) => {
+  try { await handleSourceRequest(req, res, 'stream'); }
+  catch (err) { res.status(502).json({ error: err.message }); }
+});
+
+/** GET /api/v3/toko/torrent — torrent sources only */
+app.get('/api/v3/toko/torrent', async (req, res) => {
+  try { await handleSourceRequest(req, res, 'torrent'); }
+  catch (err) { res.status(502).json({ error: err.message }); }
+});
+
+/** GET /api/v3/toko/sources — both streams + torrents */
+app.get('/api/v3/toko/sources', async (req, res) => {
+  try { await handleSourceRequest(req, res, 'sources'); }
+  catch (err) { res.status(502).json({ error: err.message }); }
+});
+
+/**
+ * GET /download/:anilistId/:episode
+ *
+ * Returns direct HLS/MP4 sources and torrent links for one episode. `lang`
+ * accepts a language code or name, and may contain comma-separated values.
+ * `type` accepts all, stream, hls/m3u8, mp4, torrent, or mkv.
+ *
+ * The endpoint intentionally returns source links instead of proxying media
+ * bytes. Provider URLs often require their original headers, which are
+ * included in each source for download clients that support them.
+ *
+ * Like the source endpoints, responses are SSE by default. Use `stream=0`
+ * when a single JSON response is preferred.
+ */
+async function handleDownloadRequest(req, res) {
+  const anilistId = Number(req.params.anilistId);
+  const episode = Number(req.params.episode);
+
+  if (!Number.isInteger(anilistId) || anilistId <= 0) {
+    return res.status(400).json({ error: 'anilistId must be a positive integer' });
+  }
+  if (!Number.isFinite(episode) || episode <= 0) {
+    return res.status(400).json({ error: 'episode must be a positive number' });
+  }
+
+  const requestedType = normalizedQueryValue(req.query.type) || 'all';
+  if (!DOWNLOAD_TYPES.has(requestedType)) {
+    return res.status(400).json({
+      error: `type must be one of: ${[...DOWNLOAD_TYPES].join(', ')}`,
+    });
+  }
+
+  const requestedLanguage = splitQueryValues(req.query.lang);
+  const t = getToko();
+  if (!t) return res.status(503).json({ error: 'Toko bundle is unavailable' });
+  const useSSE = req.query.stream !== '0';
+
+  try {
+    const opts = await optionsFromReq(req, { anilistId, episode });
+    const key = cacheKey('download', opts);
+    let result = cacheGet(key);
+    let cached = true;
+
+    if (result) {
+      result.cached = true;
+      if (useSSE) {
+        startSSE(res);
+        for (const source of result.sources) {
+          const downloadSource = normalizeDownloadSource(source);
+          if (downloadTypeMatches(source, requestedType) && languageMatches(source, requestedLanguage)) {
+            sseEvent(res, 'source', downloadSource);
+          }
+        }
+        const response = buildDownloadResponse(
+          result.sources,
+          opts,
+          requestedLanguage,
+          requestedType,
+          true,
+        );
+        sseEvent(res, 'done', {
+          totalCount: response.count,
+          cached: true,
+          languages: response.languages,
+          subtitles: response.subtitles,
+        });
+        return res.end();
+      }
+      return res.json(buildDownloadResponse(
+        result.sources,
+        opts,
+        requestedLanguage,
+        requestedType,
+        true,
+      ));
+    }
+
+    const allSources = [];
+    const providerStatus = [];
+    cached = false;
+    if (useSSE) startSSE(res);
+
+    const onChunk = (chunk) => {
+      providerStatus.push(chunk.diagnostic);
+      for (const source of chunk.results) {
+        if (!hasUsableUrl(source)) continue;
+        allSources.push(source);
+        const normalized = normalizeSource(source);
+        if (
+          downloadTypeMatches(normalized, requestedType)
+          && languageMatches(normalized, requestedLanguage)
+          && useSSE
+        ) {
+          sseEvent(res, 'source', normalizeDownloadSource(normalized));
+        }
+      }
+      if (useSSE) sseEvent(res, 'provider_status', chunk.diagnostic);
+    };
+
+    try {
+      if (typeof t.sourcesAll === 'function') {
+        await t.sourcesAll(opts, onChunk);
+      } else {
+        const rawSources = typeof t.batch === 'function' ? await t.batch(opts) : [];
+        onChunk({
+          results: rawSources,
+          diagnostic: {
+            provider: 'toko',
+            status: 'success',
+            durationMs: 0,
+            attempts: 1,
+            resultCount: rawSources.length,
+          },
+        });
+      }
+    } catch (err) {
+      console.error('[toko/download]', err.message);
+      if (useSSE) {
+        sseEvent(res, 'error', { message: err.message });
+        return res.end();
+      }
+      return res.status(502).json({ error: err.message });
+    }
+
+    result = buildFinalResponse(allSources, providerStatus, false);
+    cacheSet(key, result, STREAM_TTL_MS);
+
+    const response = buildDownloadResponse(
+      result.sources,
+      opts,
+      requestedLanguage,
+      requestedType,
+      cached,
+    );
+    if (useSSE) {
+      sseEvent(res, 'done', {
+        totalCount: response.count,
+        cached: false,
+        languages: response.languages,
+        subtitles: response.subtitles,
+      });
+      return res.end();
+    }
+
+    return res.json(response);
+  } catch (err) {
+    console.error('[toko/download]', err.message);
+    if (useSSE && !res.headersSent) startSSE(res);
+    if (useSSE) {
+      sseEvent(res, 'error', { message: err.message });
+      return res.end();
+    }
+    return res.status(502).json({ error: err.message });
+  }
+}
+
+app.get(['/download/:anilistId/:episode', '/api/v3/toko/download/:anilistId/:episode'], handleDownloadRequest);
+
+/** GET /api/v3/toko/debug — raw diagnostics per provider */
+app.get('/api/v3/toko/debug', async (req, res) => {
+  const t = getToko();
+  if (!t) return res.json({ results: [], diagnostics: [] });
+  try {
+    const opts = await optionsFromReq(req);
+    const result = typeof t.debugBatch === 'function'
+      ? await t.debugBatch(opts)
+      : { results: await t.batch(opts), diagnostics: [] };
+    res.json({
+      ...result,
+      results: result.results.map(normalizeSource),
+    });
+  } catch (err) {
+    res.status(502).json({ results: [], diagnostics: [], error: err.message });
+  }
+});
+
+app.get('/api/v3/toko/languages', async (req, res) => {
+  const t = getToko();
+  if (!t || typeof t.getLanguages !== 'function') return res.json({ languages: [] });
+  try {
+    const opts = await optionsFromReq(req);
+    res.json({ languages: (await t.getLanguages(opts)) || [] });
+  } catch (err) {
+    res.status(502).json({ languages: [], error: err.message });
+  }
+});
+
+// Episode index — delegate to the bundle when available.
+app.get('/api/v3/toko/index/episodes', async (req, res) => {
+  const t = getToko();
+  const opts = await optionsFromReq(req);
+  try {
+    if (t && typeof t.getWebsiteEpisodeIndex === 'function') {
+      const idx = await t.getWebsiteEpisodeIndex({ anilistId: opts.anilistId, titles: opts.titles });
+      if (idx && idx.episodeCount > 0) return res.json(idx);
+    }
+  } catch { /* fall through */ }
+  res.json({ provider: null, episodeCount: 0, episodes: [] });
+});
+
+/**
+ * GET /api/v3/toko/manga/chapters — chapters from all manga providers, merged.
+ *
+ * Query: anilistId | malId | title | titles[]  (anilistId preferred — MangaDex
+ * maps deterministically; the bundle resolves titles for the fuzzy providers).
+ *
+ * Response: { provider, chapterCount, chapters: [{ number, title, volume,
+ * provider, chapterKey, providerChapterId, language, scanlator, releaseDate }] }
+ */
+async function handleMangaChapters(req, res) {
+  const t = getToko();
+  const empty = { provider: null, chapterCount: 0, chapters: [] };
+  if (!t || typeof t.getMangaChapters !== 'function') return res.json(empty);
+
+  const params = mangaParamsFromReq(req);
+  const key = `manga-chapters:${params.contentMode}:${params.tatakaiId || ''}:${JSON.stringify(params.sourceIds || {})}:${params.anilistId ?? ''}:${params.malId ?? ''}:${params.title ?? ''}:${(params.titles || []).join('|')}`;
+
+  const hit = cacheGet(key);
+  if (hit) return res.json({ ...hit, cached: true });
+
+  try {
+    const entries = await t.getMangaChapters(params);
+    const chapters = flattenMangaChapters(entries);
+    const providers = [...new Set(chapters.map((c) => c.provider).filter(Boolean))];
+    const result = {
+      provider: providers[0] || null,
+      providers,
+      chapterCount: chapters.length,
+      chapters,
+      cached: false,
+      fetchedAt: new Date().toISOString(),
+    };
+    if (chapters.length > 0) cacheSet(key, result, MANGA_TTL_MS);
+    return res.json(result);
+  } catch (err) {
+    console.error('[toko/manga/chapters]', err.message);
+    return res.status(502).json({ ...empty, error: err.message });
+  }
+}
+
+/**
+ * GET /api/v3/toko/manga/pages — pages for one chapter.
+ *
+ * Query: chapterKey (required, "<provider>:<providerChapterId>"), optional
+ * provider / providerChapterId / anilistId.
+ *
+ * Response: { pageCount, pages: [{ pageNumber, imageUrl, headers, width, height }] }
+ * `headers` are the CDN replay headers (e.g. Referer); the HTTP API returns the
+ * source URL + headers rather than proxying bytes (mirrors /download), so the
+ * caller replays them. MangaDex pages carry no headers.
+ */
+async function handleMangaPages(req, res) {
+  const t = getToko();
+  const empty = { pageCount: 0, pages: [] };
+  if (!t || typeof t.getMangaPages !== 'function') return res.json(empty);
+
+  const chapterKey = String(req.query.chapterKey || '').trim();
+  if (!chapterKey) return res.status(400).json({ ...empty, error: 'chapterKey is required' });
+
+  const anilistId = Number(req.query.anilistId);
+  const params = {
+    chapterKey,
+    contentMode: req.query.contentMode === 'adult' ? 'adult' : 'sfw',
+    ...(req.query.provider ? { provider: String(req.query.provider) } : {}),
+    ...(req.query.providerChapterId ? { providerChapterId: String(req.query.providerChapterId) } : {}),
+    ...(Number.isFinite(anilistId) && anilistId > 0 ? { anilistId } : {}),
+  };
+  const key = `manga-pages:${params.contentMode}:${chapterKey}`;
+
+  const hit = cacheGet(key);
+  if (hit) return res.json({ ...hit, cached: true });
+
+  try {
+    const rawPages = await t.getMangaPages(params);
+    const pages = (Array.isArray(rawPages) ? rawPages : [])
+      .map((p, idx) => {
+        const imageUrl = String(p?.imageUrl || '');
+        if (!imageUrl) return null;
+        return {
+          pageNumber: Number.isFinite(p.pageNumber) ? p.pageNumber : idx + 1,
+          imageUrl,
+          headers: p.headers && typeof p.headers === 'object' ? p.headers : {},
+          width: p.width ?? null,
+          height: p.height ?? null,
+        };
+      })
+      .filter(Boolean);
+
+    const result = { pageCount: pages.length, pages, cached: false, fetchedAt: new Date().toISOString() };
+    if (pages.length > 0) cacheSet(key, result, MANGA_TTL_MS);
+    return res.json(result);
+  } catch (err) {
+    console.error('[toko/manga/pages]', err.message);
+    // getMangaPages throws ChapterNotFoundError when the provider yields nothing.
+    const status = /not found/i.test(err.message) ? 404 : 502;
+    return res.status(status).json({ ...empty, error: err.message });
+  }
+}
+
+app.get('/api/v3/toko/manga/chapters', handleMangaChapters);
+app.get('/api/v3/toko/manga/pages', handleMangaPages);
+
+// Chapter index — alias of manga/chapters for parity with index/episodes.
+app.get('/api/v3/toko/index/chapters', handleMangaChapters);
+
+/**
+ * GET /api/v3/toko/novel/chapters — chapters from all novel providers, merged.
+ *
+ * Query: anilistId | malId | title | titles[] (same contract as manga).
+ * Response: { provider, providers, chapterCount, chapters: [{ number, title,
+ * volume, provider, chapterKey, providerChapterId, language, translator,
+ * releaseDate }] }
+ */
+async function handleNovelChapters(req, res) {
+  const t = getToko();
+  const empty = { provider: null, providers: [], chapterCount: 0, chapters: [] };
+  if (!t || typeof t.getNovelChapters !== 'function') return res.json(empty);
+
+  const params = { ...mangaParamsFromReq(req), provider: req.query.provider || undefined, seriesId: req.query.seriesId || undefined, fullScan: req.query.fullScan === '1' };
+  const key = `novel-chapters:${params.fullScan ? 'full' : 'fast'}:${params.provider || ''}:${params.seriesId || ''}:${params.anilistId ?? ''}:${params.malId ?? ''}:${params.title ?? ''}:${(params.titles || []).join('|')}`;
+
+  const hit = cacheGet(key);
+  if (hit) return res.json({ ...hit, cached: true });
+
+  try {
+    let entries;
+    let providerStatus = [];
+    let partial = false;
+    if (typeof t.debugNovelChapters === 'function') {
+      const debug = await t.debugNovelChapters(params);
+      entries = debug && Array.isArray(debug.results) ? debug.results : [];
+      providerStatus = debug && Array.isArray(debug.diagnostics) ? debug.diagnostics : [];
+      partial = debug?.complete === false;
+    } else {
+      entries = await t.getNovelChapters(params);
+    }
+    const chapters = flattenNovelChapters(entries);
+    const providers = [...new Set(chapters.map((c) => c.provider).filter(Boolean))];
+    const result = {
+      provider: providers[0] || null,
+      providers,
+      chapterCount: chapters.length,
+      chapters,
+      providerStatus,
+      partial,
+      cached: false,
+      fetchedAt: new Date().toISOString(),
+    };
+    if (chapters.length > 0 && !partial) cacheSet(key, result, MANGA_TTL_MS);
+    return res.json(result);
+  } catch (err) {
+    console.error('[toko/novel/chapters]', err.message);
+    return res.status(502).json({ ...empty, error: err.message });
+  }
+}
+
+/**
+ * GET /api/v3/toko/novel/content — ordered paragraphs for one chapter.
+ *
+ * Query: chapterKey (required, "<provider>:<providerChapterId>"), optional
+ * provider / providerChapterId / anilistId.
+ * Response: { paragraphCount, paragraphs: [{ index, text }], title, number }
+ */
+async function handleNovelContent(req, res) {
+  const t = getToko();
+  const empty = { paragraphCount: 0, paragraphs: [] };
+  if (!t || typeof t.getNovelContent !== 'function') return res.json(empty);
+
+  const chapterKey = String(req.query.chapterKey || '').trim();
+  if (!chapterKey) return res.status(400).json({ ...empty, error: 'chapterKey is required' });
+
+  const anilistId = Number(req.query.anilistId);
+  const params = {
+    chapterKey,
+    ...(req.query.provider ? { provider: String(req.query.provider) } : {}),
+    ...(req.query.providerChapterId ? { providerChapterId: String(req.query.providerChapterId) } : {}),
+    ...(Number.isFinite(anilistId) && anilistId > 0 ? { anilistId } : {}),
+  };
+
+  try {
+    const content = await t.getNovelContent(params);
+    const paragraphs = (content && Array.isArray(content.paragraphs) ? content.paragraphs : [])
+      .map((p, idx) => ({
+        index: typeof p?.index === 'number' ? p.index : idx,
+        text: String(p?.text || '').trim(),
+      }))
+      .filter((p) => p.text);
+    if (paragraphs.length === 0) {
+      return res.status(404).json({ ...empty, error: `Chapter not found: ${chapterKey}` });
+    }
+    return res.json({
+      paragraphCount: paragraphs.length,
+      paragraphs,
+      title: content.title ?? null,
+      number: content.number ?? null,
+      provider: content.provider ?? params.provider ?? null,
+      fetchedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error('[toko/novel/content]', err.message);
+    const status = /not found/i.test(err.message) ? 404 : 502;
+    return res.status(status).json({ ...empty, error: err.message });
+  }
+}
+
+app.get('/api/v3/toko/novel/chapters', handleNovelChapters);
+app.get('/api/v3/toko/novel/search', async (req, res) => {
+  try { const t = getToko(); if (!t?.getNovelSearch) return res.status(501).json({ results: [], error: 'Update Toko to enable search' }); return res.json(await t.getNovelSearch({ query: req.query.query || '', provider: req.query.provider || undefined })); }
+  catch (error) { return res.status(502).json({ results: [], error: error.message }); }
+});
+app.get('/api/v3/toko/novel/content', handleNovelContent);
+
+// Cache management
+app.delete('/api/v3/toko/cache', (_req, res) => {
+  const size = cache.size;
+  cache.clear();
+  anilistTitleCache.clear();
+  res.json({ cleared: size });
+});
+
+app.get('/api/v3/toko/cache/stats', (_req, res) => {
+  res.json({ size: cache.size, maxSize: MAX_CACHE_SIZE });
+});
+
+// Hot-reload the bundle without restarting the server
+app.post('/api/v3/toko/reload', (_req, res) => {
+  try {
+    const prev = toko;
+    toko = null; // force re-load
+    cache.clear();
+    anilistTitleCache.clear();
+    const next = getToko();
+    if (!next) {
+      toko = prev; // revert on failure
+      return res.status(500).json({ ok: false, error: 'Bundle reload failed — check logs' });
+    }
+    console.log('[toko-api] bundle reloaded');
+    return res.json({ ok: true, reloaded: true, cacheCleared: true });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.use('/api/v3', (_req, res) => res.status(404).json({ error: 'Not found' }));
+
+// Vercel owns the HTTP server lifecycle. Do not call app.listen() from this
+// module: Vercel imports the Express app as a serverless function.
+export { app };
+export default app;

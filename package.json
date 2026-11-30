@@ -1,0 +1,28 @@
+{
+  "name": "toko-extension",
+  "version": "4.5.11",
+  "type": "module",
+  "scripts": {
+    "build": "tsx build.ts",
+    "build:vercel": "npm run build && mkdir -p api/dist && cp dist/bundle.js api/dist/bundle.cjs",
+    "build:api": "npm run build && mkdir -p api/dist && cp dist/bundle.js api/dist/bundle.cjs",
+    "start": "node api/src/start.js",
+    "dev": "node --watch api/src/start.js"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "esbuild": "^0.25.0",
+    "jszip": "^3.10.1",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "puppeteer-real-browser": "^1.4.4"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
